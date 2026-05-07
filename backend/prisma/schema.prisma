@@ -1,0 +1,260 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum RoleName {
+  APPLICANT
+  REVIEWER
+  FINANCE
+  ADMIN
+}
+
+enum ApplicationStatus {
+  DRAFT
+  SUBMITTED
+  UNDER_REVIEW
+  APPROVED
+  REFUSED
+  ADVANCE_RECORDED
+  EXPENSE_REPORT_SUBMITTED
+  EXPENSE_VERIFIED
+  SETTLEMENT_CALCULATED
+  PAYMENT_CONFIRMED
+  CLOSED
+}
+
+enum DocumentType {
+  TRAVEL_ORDER
+  INVITATION
+  CONFERENCE_INFO
+  COST_ESTIMATE
+  RECEIPT
+  PROOF_OF_ATTENDANCE
+  OTHER
+}
+
+enum DecisionOutcome {
+  APPROVED
+  REFUSED
+}
+
+enum ExpenseReportStatus {
+  SUBMITTED
+  VERIFIED
+}
+
+enum SettlementType {
+  REIMBURSEMENT
+  REPAYMENT
+  NONE
+}
+
+model User {
+  id           String         @id @default(cuid())
+  email        String         @unique
+  passwordHash String
+  name         String
+  active       Boolean        @default(true)
+  createdAt    DateTime       @default(now())
+  employee     Employee?
+  roles        Role[]         @relation("UserRoles")
+  documents    ApplicationDocument[]
+  decisions    ApplicationDecision[]
+  advances     AdvancePayment[]
+  expenseReports ExpenseReport[] @relation("SubmittedExpenseReports")
+  verifiedReports ExpenseReport[] @relation("VerifiedExpenseReports")
+  settlements  Settlement[]
+  payments     PaymentConfirmation[]
+  notifications Notification[]
+  auditLogs    AuditLog[]
+}
+
+model Role {
+  id    String   @id @default(cuid())
+  name  RoleName @unique
+  users User[]   @relation("UserRoles")
+}
+
+model Employee {
+  id             String             @id @default(cuid())
+  userId         String             @unique
+  employeeNumber String             @unique
+  firstName      String
+  lastName       String
+  academicTitle  String
+  department     String
+  eligible       Boolean            @default(true)
+  createdAt      DateTime           @default(now())
+  user           User               @relation(fields: [userId], references: [id])
+  applications   GrantApplication[]
+}
+
+model GrantApplication {
+  id                 String              @id @default(cuid())
+  applicantId        String
+  conferenceTitle    String
+  destinationCity    String
+  destinationCountry String
+  travelStartDate    DateTime
+  travelEndDate      DateTime
+  purpose            String
+  estimatedCost      Int
+  requestedAmount    Int
+  status             ApplicationStatus   @default(DRAFT)
+  submittedAt        DateTime?
+  createdAt          DateTime            @default(now())
+  updatedAt          DateTime            @updatedAt
+  applicant          Employee            @relation(fields: [applicantId], references: [id])
+  documents          ApplicationDocument[]
+  decisions          ApplicationDecision[]
+  statusHistory      StatusHistory[]
+  advancePayment     AdvancePayment?
+  expenseReport      ExpenseReport?
+  paymentConfirmations PaymentConfirmation[]
+  notifications      Notification[]
+}
+
+model ApplicationDocument {
+  id            String           @id @default(cuid())
+  applicationId String
+  uploadedById  String
+  type          DocumentType
+  originalName  String
+  storedName    String
+  mimeType      String
+  size          Int
+  storagePath   String
+  uploadedAt    DateTime         @default(now())
+  application   GrantApplication @relation(fields: [applicationId], references: [id], onDelete: Cascade)
+  uploadedBy    User             @relation(fields: [uploadedById], references: [id])
+}
+
+model ApplicationDecision {
+  id              String             @id @default(cuid())
+  applicationId   String
+  decisionMakerId String
+  outcome         DecisionOutcome
+  reason          String
+  decidedAt       DateTime           @default(now())
+  application     GrantApplication   @relation(fields: [applicationId], references: [id], onDelete: Cascade)
+  decisionMaker   User               @relation(fields: [decisionMakerId], references: [id])
+}
+
+model StatusHistory {
+  id            String            @id @default(cuid())
+  applicationId String
+  status        ApplicationStatus
+  changedById   String?
+  note          String?
+  createdAt     DateTime          @default(now())
+  application   GrantApplication  @relation(fields: [applicationId], references: [id], onDelete: Cascade)
+}
+
+model Budget {
+  id             String   @id @default(cuid())
+  year           Int      @unique
+  totalAmount    Int
+  reservedAmount Int      @default(0)
+  spentAmount    Int      @default(0)
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+}
+
+model AdvancePayment {
+  id            String           @id @default(cuid())
+  applicationId String           @unique
+  amount        Int
+  method        String
+  reference     String
+  paidAt        DateTime
+  recordedById  String
+  createdAt     DateTime         @default(now())
+  application   GrantApplication @relation(fields: [applicationId], references: [id], onDelete: Cascade)
+  recordedBy    User             @relation(fields: [recordedById], references: [id])
+}
+
+model ExpenseReport {
+  id            String              @id @default(cuid())
+  applicationId String              @unique
+  submittedById String
+  summary       String
+  status        ExpenseReportStatus @default(SUBMITTED)
+  submittedAt   DateTime            @default(now())
+  verifiedAt    DateTime?
+  verifiedById  String?
+  application   GrantApplication    @relation(fields: [applicationId], references: [id], onDelete: Cascade)
+  submittedBy   User                @relation("SubmittedExpenseReports", fields: [submittedById], references: [id])
+  verifiedBy    User?               @relation("VerifiedExpenseReports", fields: [verifiedById], references: [id])
+  items         ExpenseItem[]
+  settlement    Settlement?
+}
+
+model ExpenseItem {
+  id              String        @id @default(cuid())
+  expenseReportId String
+  category        String
+  description     String
+  amount          Int
+  verifiedAmount  Int?
+  createdAt       DateTime      @default(now())
+  expenseReport   ExpenseReport @relation(fields: [expenseReportId], references: [id], onDelete: Cascade)
+}
+
+model Settlement {
+  id                    String         @id @default(cuid())
+  expenseReportId       String         @unique
+  calculatedById        String
+  advanceAmount         Int
+  verifiedExpenseAmount Int
+  type                  SettlementType
+  amount                Int
+  createdAt             DateTime       @default(now())
+  expenseReport         ExpenseReport  @relation(fields: [expenseReportId], references: [id], onDelete: Cascade)
+  calculatedBy          User           @relation(fields: [calculatedById], references: [id])
+  paymentConfirmation   PaymentConfirmation?
+}
+
+model PaymentConfirmation {
+  id            String           @id @default(cuid())
+  applicationId String
+  settlementId  String?          @unique
+  recordedById  String
+  method        String
+  reference     String
+  confirmedAt   DateTime
+  createdAt     DateTime         @default(now())
+  application   GrantApplication @relation(fields: [applicationId], references: [id], onDelete: Cascade)
+  settlement    Settlement?      @relation(fields: [settlementId], references: [id])
+  recordedBy    User             @relation(fields: [recordedById], references: [id])
+}
+
+model Notification {
+  id            String            @id @default(cuid())
+  recipientId   String?
+  applicationId String?
+  type          String
+  subject       String
+  message       String
+  channel       String            @default("EMAIL")
+  createdAt     DateTime          @default(now())
+  recipient     User?             @relation(fields: [recipientId], references: [id])
+  application   GrantApplication? @relation(fields: [applicationId], references: [id], onDelete: Cascade)
+}
+
+model AuditLog {
+  id         String   @id @default(cuid())
+  userId     String?
+  userRole   String
+  action     String
+  objectType String
+  objectId   String?
+  result     String
+  metadata   Json?
+  createdAt  DateTime @default(now())
+  user       User?    @relation(fields: [userId], references: [id])
+}

@@ -1,0 +1,20 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: stgs-postgres-mvp
+    environment:
+      POSTGRES_USER: stgs
+      POSTGRES_PASSWORD: stgs_password
+      POSTGRES_DB: stgs
+    ports:
+      - "5433:5432"
+    volumes:
+      - stgs_mvp_postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U stgs -d stgs"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  stgs_mvp_postgres_data:

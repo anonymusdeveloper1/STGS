@@ -1,0 +1,14 @@
+node_modules
+npm-debug.log
+.git
+.gitignore
+.env
+.env.example
+dist
+build
+uploads
+.next
+.DS_Store
+*.swp
+*.swo
+*~
