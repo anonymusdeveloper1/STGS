@@ -49,6 +49,22 @@ export type StatusHistory = {
   createdAt: string;
 };
 
+export type ExpenseReportStatusHistory = {
+  id: string;
+  status: "SUBMITTED" | "VERIFIED";
+  note?: string;
+  createdAt: string;
+};
+
+export type DeadlineException = {
+  id: string;
+  applicationId: string;
+  expenseReportId?: string | null;
+  justification: string;
+  grantedByRole: string;
+  createdAt: string;
+};
+
 export type ApplicationDecision = {
   id: string;
   outcome: "APPROVED" | "REFUSED";
@@ -94,6 +110,8 @@ export type ExpenseReport = {
   verifiedAt?: string | null;
   items: ExpenseItem[];
   settlement?: Settlement | null;
+  statusHistory?: ExpenseReportStatusHistory[];
+  deadlineExceptions?: DeadlineException[];
 };
 
 export type GrantApplication = {
@@ -127,8 +145,10 @@ export type GrantApplication = {
   statusHistory?: StatusHistory[];
   advancePayment?: AdvancePayment | null;
   expenseReport?: ExpenseReport | null;
+  deadlineExceptions?: DeadlineException[];
   paymentConfirmations?: Array<{
     id: string;
+    settlementId?: string | null;
     method: string;
     reference: string;
     confirmedAt: string;
@@ -146,10 +166,14 @@ export type Budget = {
 
 export type Notification = {
   id: string;
+  recipientEmail?: string | null;
   type: string;
   subject: string;
   message: string;
+  deliveryStatus?: string;
   createdAt: string;
+  sentAt?: string | null;
+  errorMessage?: string | null;
 };
 
 export type AuditLog = {
@@ -159,10 +183,30 @@ export type AuditLog = {
   objectType: string;
   objectId?: string;
   result: string;
+  metadata?: {
+    traceability?: {
+      goals?: string[];
+      useCases?: string[];
+      requirements?: string[];
+    };
+  } | null;
   createdAt: string;
   user?: {
     id: string;
     email: string;
     name: string;
   } | null;
+};
+
+export type RequirementRegister = {
+  id: string;
+  name: string;
+  description: string;
+  priority: number;
+  source: string;
+  relatedGoal?: string | null;
+  relatedUseCase?: string | null;
+  status: string;
+  comments?: string | null;
+  updatedAt: string;
 };

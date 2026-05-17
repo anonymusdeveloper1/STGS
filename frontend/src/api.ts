@@ -1,4 +1,4 @@
-import type { AuditLog, Budget, GrantApplication, Notification, User } from "./types";
+import type { AuditLog, Budget, GrantApplication, Notification, RequirementRegister, User } from "./types";
 
 const API_URL = import.meta.env.VITE_API_URL ?? "http://localhost:4000/api";
 const TOKEN_KEY = "stgs_token";
@@ -53,6 +53,39 @@ async function request<T>(path: string, options: RequestInit = {}) {
   return data as T;
 }
 
+async function blobRequest(path: string) {
+  const token = getToken();
+  const headers = new Headers();
+  if (token) {
+    headers.set("Authorization", `Bearer ${token}`);
+  }
+
+  const response = await fetch(`${API_URL}${path}`, { headers });
+  if (!response.ok) {
+    const text = await response.text();
+    let data: { message?: string } | null = null;
+    try {
+      data = text ? JSON.parse(text) : null;
+    } catch {
+      data = null;
+    }
+    throw new ApiError(response.status, data?.message ?? "Download failed.", data);
+  }
+
+  return response.blob();
+}
+
+function saveBlob(blob: Blob, filename: string) {
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement("a");
+  anchor.href = url;
+  anchor.download = filename;
+  document.body.append(anchor);
+  anchor.click();
+  anchor.remove();
+  URL.revokeObjectURL(url);
+}
+
 export const api = {
   async login(email: string, password: string) {
     return request<{ token: string; user: User }>("/auth/login", {
@@ -81,6 +114,18 @@ export const api = {
       body: formData,
     });
   },
+  async downloadDocument(documentId: string, filename: string) {
+    const blob = await blobRequest(`/documents/${documentId}/download`);
+    saveBlob(blob, filename);
+  },
+  async bulkDownloadDocuments(applicationId: string, filename: string) {
+    const blob = await blobRequest(`/applications/${applicationId}/documents/bulk-download`);
+    saveBlob(blob, filename);
+  },
+  async exportSettlementsCsv() {
+    const blob = await blobRequest("/settlements/export.csv");
+    saveBlob(blob, "settlements.csv");
+  },
   async submitApplication(id: string) {
     return request<{ application: GrantApplication }>(`/applications/${id}/submit`, {
       method: "POST",
@@ -102,6 +147,12 @@ export const api = {
     return request<{ application: GrantApplication }>(`/applications/${id}/advance`, {
       method: "POST",
       body: JSON.stringify(input),
+    });
+  },
+  async grantDeadlineException(id: string, justification: string) {
+    return request<{ application: GrantApplication }>(`/applications/${id}/deadline-exceptions`, {
+      method: "POST",
+      body: JSON.stringify({ justification }),
     });
   },
   async submitExpenseReport(id: string, input: unknown) {
@@ -136,7 +187,16 @@ export const api = {
   async auditLogs() {
     return request<{ logs: AuditLog[] }>("/audit-logs");
   },
+  async requirementsRegister() {
+    return request<{ requirements: RequirementRegister[] }>("/requirements-register");
+  },
   async users() {
     return request<{ users: User[] }>("/admin/users");
+  },
+  async updateEligibility(userId: string, eligible: boolean) {
+    return request<{ user: User }>(`/admin/users/${userId}/eligibility`, {
+      method: "PATCH",
+      body: JSON.stringify({ eligible }),
+    });
   },
 };

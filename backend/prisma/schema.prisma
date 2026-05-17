@@ -117,6 +117,7 @@ model GrantApplication {
   expenseReport      ExpenseReport?
   paymentConfirmations PaymentConfirmation[]
   notifications      Notification[]
+  deadlineExceptions DeadlineException[]
 }
 
 model ApplicationDocument {
@@ -192,6 +193,18 @@ model ExpenseReport {
   verifiedBy    User?               @relation("VerifiedExpenseReports", fields: [verifiedById], references: [id])
   items         ExpenseItem[]
   settlement    Settlement?
+  statusHistory ExpenseReportStatusHistory[]
+  deadlineExceptions DeadlineException[]
+}
+
+model ExpenseReportStatusHistory {
+  id              String              @id @default(cuid())
+  expenseReportId String
+  status          ExpenseReportStatus
+  changedById     String?
+  note            String?
+  createdAt       DateTime            @default(now())
+  expenseReport   ExpenseReport       @relation(fields: [expenseReportId], references: [id], onDelete: Cascade)
 }
 
 model ExpenseItem {
@@ -236,12 +249,16 @@ model PaymentConfirmation {
 model Notification {
   id            String            @id @default(cuid())
   recipientId   String?
+  recipientEmail String?
   applicationId String?
   type          String
   subject       String
   message       String
   channel       String            @default("EMAIL")
+  deliveryStatus String            @default("LOGGED")
   createdAt     DateTime          @default(now())
+  sentAt         DateTime?
+  errorMessage   String?
   recipient     User?             @relation(fields: [recipientId], references: [id])
   application   GrantApplication? @relation(fields: [applicationId], references: [id], onDelete: Cascade)
 }
@@ -257,4 +274,29 @@ model AuditLog {
   metadata   Json?
   createdAt  DateTime @default(now())
   user       User?    @relation(fields: [userId], references: [id])
+}
+
+model DeadlineException {
+  id              String        @id @default(cuid())
+  expenseReportId String?
+  applicationId   String
+  justification   String
+  grantedById     String
+  grantedByRole   String
+  createdAt       DateTime      @default(now())
+  application      GrantApplication @relation(fields: [applicationId], references: [id], onDelete: Cascade)
+  expenseReport   ExpenseReport? @relation(fields: [expenseReportId], references: [id], onDelete: Cascade)
+}
+
+model RequirementRegister {
+  id             String   @id
+  name           String
+  description    String
+  priority       Int
+  source         String
+  relatedGoal    String?
+  relatedUseCase String?
+  status         String
+  comments       String?
+  updatedAt      DateTime @updatedAt
 }

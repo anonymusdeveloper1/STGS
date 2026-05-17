@@ -7,24 +7,76 @@ import bcrypt from "bcryptjs";
 import jwt from "jsonwebtoken";
 import multer from "multer";
 import { z, ZodError } from "zod";
-import {
-  ApplicationStatus,
-  DecisionOutcome,
-  DocumentType,
-  ExpenseReportStatus,
-  RoleName,
+import type {
+  ApplicationStatus as ApplicationStatusValue,
+  DecisionOutcome as DecisionOutcomeValue,
+  DocumentType as DocumentTypeValue,
+  ExpenseReportStatus as ExpenseReportStatusValue,
+  RoleName as RoleNameValue,
 } from "@prisma/client";
 import { config } from "./config.js";
 import { prisma } from "./prisma.js";
 import { authenticate, hasRole, requireRoles } from "./middleware/auth.js";
 import { audit } from "./services/audit.js";
-import { notifyRole, notifyUser } from "./services/notifications.js";
+import { notifyEmailAddress, notifyRole, notifyUser } from "./services/notifications.js";
 import { calculateSettlement } from "./services/settlement.js";
 import { setApplicationStatus } from "./services/status.js";
+
+const RoleName = {
+  APPLICANT: "APPLICANT",
+  REVIEWER: "REVIEWER",
+  FINANCE: "FINANCE",
+  ADMIN: "ADMIN",
+} as const satisfies Record<RoleNameValue, RoleNameValue>;
+
+const ApplicationStatus = {
+  DRAFT: "DRAFT",
+  SUBMITTED: "SUBMITTED",
+  UNDER_REVIEW: "UNDER_REVIEW",
+  APPROVED: "APPROVED",
+  REFUSED: "REFUSED",
+  ADVANCE_RECORDED: "ADVANCE_RECORDED",
+  EXPENSE_REPORT_SUBMITTED: "EXPENSE_REPORT_SUBMITTED",
+  EXPENSE_VERIFIED: "EXPENSE_VERIFIED",
+  SETTLEMENT_CALCULATED: "SETTLEMENT_CALCULATED",
+  PAYMENT_CONFIRMED: "PAYMENT_CONFIRMED",
+  CLOSED: "CLOSED",
+} as const satisfies Record<ApplicationStatusValue, ApplicationStatusValue>;
+
+const DocumentType = {
+  TRAVEL_ORDER: "TRAVEL_ORDER",
+  INVITATION: "INVITATION",
+  CONFERENCE_INFO: "CONFERENCE_INFO",
+  COST_ESTIMATE: "COST_ESTIMATE",
+  RECEIPT: "RECEIPT",
+  PROOF_OF_ATTENDANCE: "PROOF_OF_ATTENDANCE",
+  OTHER: "OTHER",
+} as const satisfies Record<DocumentTypeValue, DocumentTypeValue>;
+
+const DecisionOutcome = {
+  APPROVED: "APPROVED",
+  REFUSED: "REFUSED",
+} as const satisfies Record<DecisionOutcomeValue, DecisionOutcomeValue>;
+
+const ExpenseReportStatus = {
+  SUBMITTED: "SUBMITTED",
+  VERIFIED: "VERIFIED",
+} as const satisfies Record<ExpenseReportStatusValue, ExpenseReportStatusValue>;
 
 fs.mkdirSync(config.uploadDir, { recursive: true });
 
 const app = express();
+
+const allowedExpenseCategories = [
+  "Conference fee",
+  "Travel",
+  "Accommodation",
+  "Meals",
+  "Visa",
+  "Other",
+] as const;
+
+type ExpenseCategory = (typeof allowedExpenseCategories)[number];
 
 app.use(cors({
   origin(origin, callback) {
@@ -59,15 +111,22 @@ const upload = multer({
   },
 });
 
+function dateField(label: string) {
+  return z.string()
+    .min(1, `${label} is required.`)
+    .refine((value) => !Number.isNaN(Date.parse(value)), `${label} must be a valid date.`)
+    .transform((value) => new Date(value));
+}
+
 const applicationSchema = z.object({
-  conferenceTitle: z.string().min(3),
-  destinationCity: z.string().min(2),
-  destinationCountry: z.string().min(2),
-  travelStartDate: z.coerce.date(),
-  travelEndDate: z.coerce.date(),
-  purpose: z.string().min(10),
-  estimatedCost: z.coerce.number().int().positive(),
-  requestedAmount: z.coerce.number().int().positive(),
+  conferenceTitle: z.string().trim().min(3, "Conference title must be at least 3 characters."),
+  destinationCity: z.string().trim().min(2, "Destination city is required."),
+  destinationCountry: z.string().trim().min(2, "Destination country is required."),
+  travelStartDate: dateField("Travel start date"),
+  travelEndDate: dateField("Travel end date"),
+  purpose: z.string().trim().min(10, "Purpose must be at least 10 characters."),
+  estimatedCost: z.coerce.number().int("Estimated cost must be a whole number.").positive("Estimated cost must be greater than 0."),
+  requestedAmount: z.coerce.number().int("Requested amount must be a whole number.").positive("Requested amount must be greater than 0."),
 }).refine((data) => data.travelEndDate >= data.travelStartDate, {
   path: ["travelEndDate"],
   message: "Travel end date must be after start date.",
@@ -87,7 +146,10 @@ const advanceSchema = z.object({
 const expenseReportSchema = z.object({
   summary: z.string().min(5),
   items: z.array(z.object({
-    category: z.string().min(2),
+    category: z.string().trim().min(2).refine(
+      (category) => allowedExpenseCategories.includes(category as ExpenseCategory),
+      `Expense category must be one of: ${allowedExpenseCategories.join(", ")}.`,
+    ),
     description: z.string().min(2),
     amount: z.coerce.number().int().positive(),
   })).min(1),
@@ -107,6 +169,14 @@ const paymentConfirmationSchema = z.object({
   confirmedAt: z.coerce.date(),
 });
 
+const deadlineExceptionSchema = z.object({
+  justification: z.string().trim().min(10, "A justification of at least 10 characters is required."),
+});
+
+const eligibilitySchema = z.object({
+  eligible: z.boolean(),
+});
+
 function asyncHandler(handler: (req: Request, res: Response, next: NextFunction) => Promise<unknown>) {
   return (req: Request, res: Response, next: NextFunction) => {
     Promise.resolve(handler(req, res, next)).catch(next);
@@ -117,7 +187,7 @@ function publicUser(user: {
   id: string;
   email: string;
   name: string;
-  roles: { name: RoleName }[];
+  roles: { name: RoleNameValue }[];
   employee?: { id: string; eligible: boolean } | null;
 }) {
   return {
@@ -168,9 +238,18 @@ async function getApplicationOr404(id: string) {
         include: {
           items: true,
           settlement: true,
+          statusHistory: {
+            orderBy: { createdAt: "asc" },
+          },
+          deadlineExceptions: {
+            orderBy: { createdAt: "desc" },
+          },
         },
       },
       paymentConfirmations: true,
+      deadlineExceptions: {
+        orderBy: { createdAt: "desc" },
+      },
     },
   });
 }
@@ -209,6 +288,89 @@ const requiredSubmissionDocuments = [
   DocumentType.CONFERENCE_INFO,
   DocumentType.COST_ESTIMATE,
 ];
+const requiredApprovalDocuments = [DocumentType.TRAVEL_ORDER];
+const requiredExpenseDocuments = [DocumentType.RECEIPT, DocumentType.PROOF_OF_ATTENDANCE];
+const auditReadyStatuses: ApplicationStatusValue[] = [
+  ApplicationStatus.APPROVED,
+  ApplicationStatus.ADVANCE_RECORDED,
+  ApplicationStatus.EXPENSE_REPORT_SUBMITTED,
+  ApplicationStatus.EXPENSE_VERIFIED,
+  ApplicationStatus.SETTLEMENT_CALCULATED,
+  ApplicationStatus.PAYMENT_CONFIRMED,
+  ApplicationStatus.CLOSED,
+];
+
+function documentLabel(type: DocumentTypeValue) {
+  return type.replaceAll("_", " ").toLowerCase();
+}
+
+function missingDocumentMessage(types: DocumentTypeValue[]) {
+  return `Missing required documents: ${types.map(documentLabel).join(", ")}.`;
+}
+
+function safeStoredPath(storagePath: string) {
+  const resolved = path.resolve(storagePath);
+  const uploadRoot = config.uploadDir.endsWith(path.sep) ? config.uploadDir : `${config.uploadDir}${path.sep}`;
+
+  if (!resolved.startsWith(uploadRoot)) {
+    throw new Error("Document storage path is outside the configured upload directory.");
+  }
+
+  return resolved;
+}
+
+function archiveName(value: string) {
+  const normalized = value.replace(/[^a-zA-Z0-9._-]+/g, "_").replace(/^_+|_+$/g, "");
+  return (normalized || "document").slice(0, 96);
+}
+
+function octal(value: number, bytes: number) {
+  const text = value.toString(8).slice(-(bytes - 1));
+  return text.padStart(bytes - 1, "0") + "\0";
+}
+
+function tarHeader(name: string, size: number, mtime: number) {
+  const header = Buffer.alloc(512, 0);
+  header.write(name, 0, 100, "utf8");
+  header.write(octal(0o644, 8), 100, 8, "ascii");
+  header.write(octal(0, 8), 108, 8, "ascii");
+  header.write(octal(0, 8), 116, 8, "ascii");
+  header.write(octal(size, 12), 124, 12, "ascii");
+  header.write(octal(mtime, 12), 136, 12, "ascii");
+  header.fill(" ", 148, 156);
+  header.write("0", 156, 1, "ascii");
+  header.write("ustar\0", 257, 6, "ascii");
+  header.write("00", 263, 2, "ascii");
+
+  let checksum = 0;
+  for (const byte of header) checksum += byte;
+  header.write(checksum.toString(8).padStart(6, "0"), 148, 6, "ascii");
+  header[154] = 0;
+  header[155] = 32;
+  return header;
+}
+
+async function writeFileToTar(res: Response, filePath: string, name: string) {
+  const stats = await fs.promises.stat(filePath);
+  res.write(tarHeader(name, stats.size, Math.floor(stats.mtimeMs / 1000)));
+
+  await new Promise<void>((resolve, reject) => {
+    const stream = fs.createReadStream(filePath);
+    stream.on("data", (chunk) => {
+      if (!res.write(chunk)) {
+        stream.pause();
+        res.once("drain", () => stream.resume());
+      }
+    });
+    stream.on("end", resolve);
+    stream.on("error", reject);
+  });
+
+  const padding = (512 - (stats.size % 512)) % 512;
+  if (padding > 0) {
+    res.write(Buffer.alloc(padding, 0));
+  }
+}
 
 app.get("/api/health", (_req, res) => {
   res.json({ status: "ok" });
@@ -253,7 +415,11 @@ app.post("/api/auth/login", asyncHandler(async (req, res) => {
     return res.status(401).json({ message: "Invalid email or password." });
   }
 
-  const token = jwt.sign({ sub: user.id }, config.jwtSecret, { expiresIn: "8h" });
+  const token = jwt.sign(
+    { sub: user.id },
+    config.jwtSecret,
+    { expiresIn: config.sessionExpiresIn as jwt.SignOptions["expiresIn"] },
+  );
 
   await prisma.auditLog.create({
     data: {
@@ -300,9 +466,18 @@ app.get("/api/applications", asyncHandler(async (req, res) => {
         include: {
           items: true,
           settlement: true,
+          statusHistory: {
+            orderBy: { createdAt: "asc" },
+          },
+          deadlineExceptions: {
+            orderBy: { createdAt: "desc" },
+          },
         },
       },
       paymentConfirmations: true,
+      deadlineExceptions: {
+        orderBy: { createdAt: "desc" },
+      },
     },
   });
 
@@ -355,7 +530,7 @@ app.put("/api/applications/:id", requireRoles(RoleName.APPLICANT), asyncHandler(
     return res.status(403).json({ message: "Only the owner can update this application." });
   }
 
-  const editableStatuses: ApplicationStatus[] = [ApplicationStatus.DRAFT, ApplicationStatus.REFUSED];
+  const editableStatuses: ApplicationStatusValue[] = [ApplicationStatus.DRAFT, ApplicationStatus.REFUSED];
   if (!editableStatuses.includes(application.status)) {
     return res.status(409).json({ message: "Only draft or refused applications can be edited." });
   }
@@ -378,7 +553,7 @@ app.put("/api/applications/:id", requireRoles(RoleName.APPLICANT), asyncHandler(
   res.json({ application: updated });
 }));
 
-app.post("/api/applications/:id/documents", upload.single("file"), asyncHandler(async (req, res) => {
+app.post("/api/applications/:id/documents", requireRoles(RoleName.APPLICANT), upload.single("file"), asyncHandler(async (req, res) => {
   const application = await requireApplicationAccess(req, res);
   if (!application) return;
 
@@ -389,8 +564,8 @@ app.post("/api/applications/:id/documents", upload.single("file"), asyncHandler(
   const type = z.nativeEnum(DocumentType).parse(req.body.type);
   const user = requireUser(req);
 
-  if (application.applicantId !== user.employeeId && !hasRole(req, RoleName.ADMIN) && !hasRole(req, RoleName.FINANCE)) {
-    return res.status(403).json({ message: "You cannot upload documents for this application." });
+  if (application.applicantId !== user.employeeId) {
+    return res.status(403).json({ message: "Only the applicant who owns this application can upload documents." });
   }
 
   const document = await prisma.applicationDocument.create({
@@ -420,6 +595,106 @@ app.post("/api/applications/:id/documents", upload.single("file"), asyncHandler(
   res.status(201).json({ document });
 }));
 
+app.get("/api/documents/:id/download", asyncHandler(async (req, res) => {
+  const document = await prisma.applicationDocument.findUnique({
+    where: { id: routeParam(req, "id") },
+    include: {
+      application: true,
+    },
+  });
+
+  if (!document) {
+    return res.status(404).json({ message: "Document not found." });
+  }
+
+  if (!canAccessApplication(req, document.application)) {
+    return res.status(403).json({ message: "You cannot download this document." });
+  }
+
+  const filePath = safeStoredPath(document.storagePath);
+  if (!fs.existsSync(filePath)) {
+    return res.status(404).json({ message: "Stored document file was not found." });
+  }
+
+  await audit(req, {
+    action: "DOCUMENT_DOWNLOADED",
+    objectType: "ApplicationDocument",
+    objectId: document.id,
+    metadata: {
+      applicationId: document.applicationId,
+      type: document.type,
+    },
+  });
+
+  return res.download(filePath, document.originalName);
+}));
+
+app.get("/api/applications/:id/documents/bulk-download", requireRoles(RoleName.REVIEWER, RoleName.ADMIN), asyncHandler(async (req, res) => {
+  const application = await requireApplicationAccess(req, res);
+  if (!application) return;
+
+  if (!auditReadyStatuses.includes(application.status)) {
+    return res.status(409).json({ message: "Bulk document download is available only for approved applications." });
+  }
+
+  if (application.documents.length === 0) {
+    return res.status(404).json({ message: "No documents are available for this application." });
+  }
+
+  await audit(req, {
+    action: "DOCUMENTS_BULK_DOWNLOADED",
+    objectType: "GrantApplication",
+    objectId: application.id,
+    metadata: {
+      documentCount: application.documents.length,
+      requirement: "SI-05",
+    },
+  });
+
+  res.setHeader("Content-Type", "application/x-tar");
+  res.setHeader(
+    "Content-Disposition",
+    `attachment; filename="${archiveName(application.conferenceTitle)}-documents.tar"`,
+  );
+
+  for (const document of application.documents) {
+    const filePath = safeStoredPath(document.storagePath);
+    if (!fs.existsSync(filePath)) continue;
+
+    const name = archiveName(`${document.type}-${document.originalName}`);
+    await writeFileToTar(res, filePath, name);
+  }
+
+  res.end(Buffer.alloc(1024, 0));
+}));
+
+function addWorkingDays(date: Date, days: number) {
+  const result = new Date(date);
+  let remaining = days;
+  while (remaining > 0) {
+    result.setDate(result.getDate() + 1);
+    const day = result.getDay();
+    if (day !== 0 && day !== 6) {
+      remaining -= 1;
+    }
+  }
+  result.setHours(23, 59, 59, 999);
+  return result;
+}
+
+function expenseReportDeadline(application: { travelEndDate: Date }) {
+  return addWorkingDays(application.travelEndDate, 2);
+}
+
+function hasDeadlineException(application: { deadlineExceptions?: unknown[] }) {
+  return Boolean(application.deadlineExceptions?.length);
+}
+
+function csvCell(value: unknown) {
+  const text = value instanceof Date ? value.toISOString() : String(value ?? "");
+  return `"${text.replaceAll("\"", "\"\"")}"`;
+}
+
 app.post("/api/applications/:id/submit", requireRoles(RoleName.APPLICANT), asyncHandler(async (req, res) => {
   const application = await requireApplicationAccess(req, res);
   if (!application) return;
@@ -431,8 +706,16 @@ app.post("/api/applications/:id/submit", requireRoles(RoleName.APPLICANT), async
   const existingTypes = new Set(application.documents.map((document) => document.type));
   const missing = requiredSubmissionDocuments.filter((type) => !existingTypes.has(type));
   if (missing.length > 0) {
+    await audit(req, {
+      action: "APPLICATION_SUBMISSION_BLOCKED",
+      objectType: "GrantApplication",
+      objectId: application.id,
+      result: "FAILED",
+      metadata: { missingDocuments: missing },
+    });
+
     return res.status(400).json({
-      message: "Missing required documents.",
+      message: missingDocumentMessage(missing),
       missingDocuments: missing,
     });
   }
@@ -462,6 +745,16 @@ app.post("/api/applications/:id/submit", requireRoles(RoleName.APPLICANT), async
     subject: "New travel grant application submitted",
     message: `${req.user?.name} submitted an application for ${application.conferenceTitle}.`,
   });
+
+  await Promise.all(config.administrativeEmails.map((recipientEmail) =>
+    notifyEmailAddress({
+      recipientEmail,
+      applicationId: application.id,
+      type: "APPLICATION_SUBMITTED_ADMIN_COPY",
+      subject: "Travel grant application submitted",
+      message: `${req.user?.name} submitted an application for ${application.conferenceTitle}.`,
+    }),
+  ));
 
   await notifyUser({
     recipientId: req.user?.id,
@@ -494,8 +787,20 @@ app.post("/api/applications/:id/approve", requireRoles(RoleName.REVIEWER, RoleNa
 
   const { reason } = decisionSchema.parse(req.body);
   const existingTypes = new Set(application.documents.map((document) => document.type));
-  if (!existingTypes.has(DocumentType.TRAVEL_ORDER)) {
-    return res.status(400).json({ message: "Travel Order document is required before approval." });
+  const missingApprovalDocuments = requiredApprovalDocuments.filter((type) => !existingTypes.has(type));
+  if (missingApprovalDocuments.length > 0) {
+    await audit(req, {
+      action: "APPLICATION_APPROVAL_BLOCKED",
+      objectType: "GrantApplication",
+      objectId: application.id,
+      result: "FAILED",
+      metadata: { missingDocuments: missingApprovalDocuments },
+    });
+
+    return res.status(400).json({
+      message: missingDocumentMessage(missingApprovalDocuments),
+      missingDocuments: missingApprovalDocuments,
+    });
   }
 
   const budgetYear = application.travelStartDate.getFullYear();
@@ -606,7 +911,7 @@ app.post("/api/applications/:id/advance", requireRoles(RoleName.FINANCE, RoleNam
   const application = await requireApplicationAccess(req, res);
   if (!application) return;
 
-  const advanceStatuses: ApplicationStatus[] = [ApplicationStatus.APPROVED, ApplicationStatus.ADVANCE_RECORDED];
+  const advanceStatuses: ApplicationStatusValue[] = [ApplicationStatus.APPROVED, ApplicationStatus.ADVANCE_RECORDED];
   if (!advanceStatuses.includes(application.status)) {
     return res.status(409).json({ message: "Advance can only be recorded for approved applications." });
   }
@@ -651,6 +956,54 @@ app.post("/api/applications/:id/advance", requireRoles(RoleName.FINANCE, RoleNam
   res.json({ application: updated });
 }));
 
+app.post("/api/applications/:id/deadline-exceptions", requireRoles(RoleName.REVIEWER, RoleName.ADMIN), asyncHandler(async (req, res) => {
+  const application = await requireApplicationAccess(req, res);
+  if (!application) return;
+
+  const eligibleStatuses: ApplicationStatusValue[] = [
+    ApplicationStatus.APPROVED,
+    ApplicationStatus.ADVANCE_RECORDED,
+    ApplicationStatus.EXPENSE_REPORT_SUBMITTED,
+    ApplicationStatus.EXPENSE_VERIFIED,
+  ];
+  if (!eligibleStatuses.includes(application.status)) {
+    return res.status(409).json({ message: "Deadline exceptions are available after application approval." });
+  }
+
+  const data = deadlineExceptionSchema.parse(req.body);
+  const exception = await prisma.deadlineException.create({
+    data: {
+      applicationId: application.id,
+      expenseReportId: application.expenseReport?.id,
+      justification: data.justification,
+      grantedById: req.user!.id,
+      grantedByRole: req.user!.roles[0] ?? RoleName.ADMIN,
+    },
+  });
+
+  await notifyUser({
+    recipientId: application.applicant.user.id,
+    applicationId: application.id,
+    type: "DEADLINE_EXCEPTION_GRANTED",
+    subject: "Expense report deadline exception approved",
+    message: `A deadline exception was approved for ${application.conferenceTitle}.`,
+  });
+
+  await audit(req, {
+    action: "DEADLINE_EXCEPTION_GRANTED",
+    objectType: "DeadlineException",
+    objectId: exception.id,
+    metadata: {
+      applicationId: application.id,
+      expenseReportId: application.expenseReport?.id,
+      requirement: "FR-17",
+    },
+  });
+
+  const updated = await getApplicationOr404(application.id);
+  res.status(201).json({ application: updated, exception });
+}));
+
 app.post("/api/applications/:id/expense-report", requireRoles(RoleName.APPLICANT), asyncHandler(async (req, res) => {
   const application = await requireApplicationAccess(req, res);
   if (!application) return;
@@ -659,14 +1012,46 @@ app.post("/api/applications/:id/expense-report", requireRoles(RoleName.APPLICANT
     return res.status(403).json({ message: "Only the owner can submit the expense report." });
   }
 
-  const expenseReportStatuses: ApplicationStatus[] = [ApplicationStatus.APPROVED, ApplicationStatus.ADVANCE_RECORDED];
+  const expenseReportStatuses: ApplicationStatusValue[] = [ApplicationStatus.APPROVED, ApplicationStatus.ADVANCE_RECORDED];
   if (!expenseReportStatuses.includes(application.status)) {
     return res.status(409).json({ message: "Expense reports can only be submitted after approval or advance recording." });
   }
 
+  const deadline = expenseReportDeadline(application);
+  if (new Date() > deadline && !hasDeadlineException(application)) {
+    await audit(req, {
+      action: "EXPENSE_REPORT_SUBMISSION_BLOCKED",
+      objectType: "GrantApplication",
+      objectId: application.id,
+      result: "FAILED",
+      metadata: {
+        reason: "DEADLINE_PASSED",
+        deadline: deadline.toISOString(),
+        requirement: "FR-17",
+      },
+    });
+
+    return res.status(409).json({
+      message: `Expense report deadline passed on ${deadline.toISOString().slice(0, 10)}. An authorized deadline exception is required.`,
+      deadline: deadline.toISOString(),
+    });
+  }
+
   const existingTypes = new Set(application.documents.map((document) => document.type));
-  if (!existingTypes.has(DocumentType.PROOF_OF_ATTENDANCE)) {
-    return res.status(400).json({ message: "Proof of attendance document is required for expense report submission." });
+  const missingExpenseDocuments = requiredExpenseDocuments.filter((type) => !existingTypes.has(type));
+  if (missingExpenseDocuments.length > 0) {
+    await audit(req, {
+      action: "EXPENSE_REPORT_SUBMISSION_BLOCKED",
+      objectType: "GrantApplication",
+      objectId: application.id,
+      result: "FAILED",
+      metadata: { missingDocuments: missingExpenseDocuments },
+    });
+
+    return res.status(400).json({
+      message: missingDocumentMessage(missingExpenseDocuments),
+      missingDocuments: missingExpenseDocuments,
+    });
   }
 
   const data = expenseReportSchema.parse(req.body);
@@ -693,6 +1078,15 @@ app.post("/api/applications/:id/expense-report", requireRoles(RoleName.APPLICANT
       },
     },
     include: { items: true },
+  });
+
+  await prisma.expenseReportStatusHistory.create({
+    data: {
+      expenseReportId: report.id,
+      status: ExpenseReportStatus.SUBMITTED,
+      changedById: req.user!.id,
+      note: "Expense report submitted.",
+    },
   });
 
   await setApplicationStatus(prisma, {
@@ -758,6 +1152,15 @@ app.post("/api/expense-reports/:id/verify", requireRoles(RoleName.FINANCE, RoleN
       },
     });
 
+    await tx.expenseReportStatusHistory.create({
+      data: {
+        expenseReportId: report.id,
+        status: ExpenseReportStatus.VERIFIED,
+        changedById: req.user!.id,
+        note: "Expense report verified by finance.",
+      },
+    });
+
     await setApplicationStatus(tx, {
       applicationId: report.applicationId,
       status: ApplicationStatus.EXPENSE_VERIFIED,
@@ -770,11 +1173,25 @@ app.post("/api/expense-reports/:id/verify", requireRoles(RoleName.FINANCE, RoleN
     action: "EXPENSE_REPORT_VERIFIED",
     objectType: "ExpenseReport",
     objectId: report.id,
+    metadata: {
+      applicationId: report.applicationId,
+      previousStatus: report.status,
+      status: ExpenseReportStatus.VERIFIED,
+    },
   });
 
   const updatedReport = await prisma.expenseReport.findUnique({
     where: { id: report.id },
-    include: { items: true, settlement: true },
+    include: {
+      items: true,
+      settlement: true,
+      statusHistory: {
+        orderBy: { createdAt: "asc" },
+      },
+      deadlineExceptions: {
+        orderBy: { createdAt: "desc" },
+      },
+    },
   });
 
   res.json({ report: updatedReport });
@@ -861,6 +1278,101 @@ app.post("/api/expense-reports/:id/settlement", requireRoles(RoleName.FINANCE, R
   res.json({ settlement });
 }));
 
+app.get("/api/settlements/export.csv", requireRoles(RoleName.FINANCE, RoleName.ADMIN), asyncHandler(async (req, res) => {
+  const query = z.object({
+    year: z.coerce.number().int().optional(),
+    month: z.coerce.number().int().min(1).max(12).optional(),
+  }).parse(req.query);
+
+  const where: { createdAt?: { gte: Date; lt: Date } } = {};
+  if (query.year && query.month) {
+    where.createdAt = {
+      gte: new Date(Date.UTC(query.year, query.month - 1, 1)),
+      lt: new Date(Date.UTC(query.year, query.month, 1)),
+    };
+  } else if (query.year) {
+    where.createdAt = {
+      gte: new Date(Date.UTC(query.year, 0, 1)),
+      lt: new Date(Date.UTC(query.year + 1, 0, 1)),
+    };
+  }
+
+  const settlements = await prisma.settlement.findMany({
+    where,
+    orderBy: { createdAt: "desc" },
+    take: 500,
+    include: {
+      expenseReport: {
+        include: {
+          application: {
+            include: {
+              applicant: {
+                include: {
+                  user: {
+                    select: { name: true, email: true },
+                  },
+                },
+              },
+              advancePayment: true,
+              paymentConfirmations: true,
+            },
+          },
+        },
+      },
+    },
+  });
+
+  const header = [
+    "settlementId",
+    "applicationId",
+    "applicantName",
+    "applicantEmail",
+    "conferenceTitle",
+    "advanceAmount",
+    "verifiedExpenseAmount",
+    "settlementType",
+    "settlementAmount",
+    "calculatedAt",
+    "paymentReference",
+    "paymentConfirmedAt",
+  ];
+  const rows = settlements.map((settlement) => {
+    const application = settlement.expenseReport.application;
+    const payment = application.paymentConfirmations.find((confirmation) => confirmation.settlementId === settlement.id)
+      ?? application.paymentConfirmations[0];
+    return [
+      settlement.id,
+      application.id,
+      application.applicant.user.name,
+      application.applicant.user.email,
+      application.conferenceTitle,
+      settlement.advanceAmount,
+      settlement.verifiedExpenseAmount,
+      settlement.type,
+      settlement.amount,
+      settlement.createdAt,
+      payment?.reference,
+      payment?.confirmedAt,
+    ].map(csvCell).join(",");
+  });
+
+  await audit(req, {
+    action: "SETTLEMENT_EXPORT_DOWNLOADED",
+    objectType: "SettlementExport",
+    metadata: {
+      recordCount: settlements.length,
+      year: query.year,
+      month: query.month,
+      requirement: "SI-02",
+    },
+  });
+
+  const period = query.year ? `${query.year}${query.month ? `-${String(query.month).padStart(2, "0")}` : ""}` : "all";
+  res.setHeader("Content-Type", "text/csv; charset=utf-8");
+  res.setHeader("Content-Disposition", `attachment; filename="settlements-${period}.csv"`);
+  res.send([header.join(","), ...rows].join("\n"));
+}));
+
 app.post("/api/applications/:id/payment-confirmation", requireRoles(RoleName.FINANCE, RoleName.ADMIN), asyncHandler(async (req, res) => {
   const application = await requireApplicationAccess(req, res);
   if (!application) return;
@@ -928,7 +1440,7 @@ app.get("/api/notifications", asyncHandler(async (req, res) => {
   res.json({ notifications });
 }));
 
-app.get("/api/audit-logs", requireRoles(RoleName.ADMIN), asyncHandler(async (_req, res) => {
+app.get("/api/audit-logs", requireRoles(RoleName.ADMIN, RoleName.REVIEWER), asyncHandler(async (_req, res) => {
   const logs = await prisma.auditLog.findMany({
     orderBy: { createdAt: "desc" },
     take: 200,
@@ -942,6 +1454,18 @@ app.get("/api/audit-logs", requireRoles(RoleName.ADMIN), asyncHandler(async (_re
   res.json({ logs });
 }));
 
+app.all("/api/audit-logs/:id", requireRoles(RoleName.ADMIN, RoleName.REVIEWER), (_req, res) => {
+  res.status(405).json({ message: "Audit log records are immutable and cannot be modified or deleted." });
+});
+
+app.get("/api/requirements-register", requireRoles(RoleName.ADMIN, RoleName.REVIEWER), asyncHandler(async (_req, res) => {
+  const requirements = await prisma.requirementRegister.findMany({
+    orderBy: { id: "asc" },
+  });
+
+  res.json({ requirements });
+}));
+
 app.get("/api/admin/users", requireRoles(RoleName.ADMIN), asyncHandler(async (_req, res) => {
   const users = await prisma.user.findMany({
     orderBy: { name: "asc" },
@@ -952,6 +1476,41 @@ app.get("/api/admin/users", requireRoles(RoleName.ADMIN), asyncHandler(async (_r
   });
 
   res.json({ users: users.map(publicUser) });
+}));
+
+app.patch("/api/admin/users/:id/eligibility", requireRoles(RoleName.ADMIN), asyncHandler(async (req, res) => {
+  const data = eligibilitySchema.parse(req.body);
+  const user = await prisma.user.findUnique({
+    where: { id: routeParam(req, "id") },
+    include: { employee: true },
+  });
+
+  if (!user?.employee) {
+    return res.status(404).json({ message: "Employee record not found for this user." });
+  }
+
+  await prisma.employee.update({
+    where: { id: user.employee.id },
+    data: { eligible: data.eligible },
+  });
+
+  const updated = await prisma.user.findUniqueOrThrow({
+    where: { id: user.id },
+    include: { roles: true, employee: true },
+  });
+
+  await audit(req, {
+    action: "EMPLOYEE_ELIGIBILITY_UPDATED",
+    objectType: "Employee",
+    objectId: user.employee.id,
+    metadata: {
+      userId: user.id,
+      eligible: data.eligible,
+      requirement: "SI-03",
+    },
+  });
+
+  res.json({ user: publicUser(updated) });
 }));
 
 app.use((error: unknown, _req: Request, res: Response, _next: NextFunction) => {

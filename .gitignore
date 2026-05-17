@@ -3,7 +3,11 @@ dist/
 .env
 .DS_Store
 *.log
+*.err
 *.err.log
+outputs/
+SRS_Final_extracted.txt
+~$*
 
 backend/node_modules/
 backend/dist/

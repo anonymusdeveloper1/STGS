@@ -1,22 +1,20 @@
-import { SettlementType } from "@prisma/client";
-
 export function calculateSettlement(advanceAmount: number, verifiedExpenseAmount: number) {
   if (verifiedExpenseAmount > advanceAmount) {
     return {
-      type: SettlementType.REIMBURSEMENT,
+      type: "REIMBURSEMENT" as const,
       amount: verifiedExpenseAmount - advanceAmount,
     };
   }
 
   if (advanceAmount > verifiedExpenseAmount) {
     return {
-      type: SettlementType.REPAYMENT,
+      type: "REPAYMENT" as const,
       amount: advanceAmount - verifiedExpenseAmount,
     };
   }
 
   return {
-    type: SettlementType.NONE,
+    type: "NONE" as const,
     amount: 0,
   };
 }

@@ -11,8 +11,10 @@ import {
 } from "react-router-dom";
 import {
   Bell,
+  Archive,
   CheckCircle,
   ClipboardCheck,
+  Download,
   FileText,
   History,
   LayoutDashboard,
@@ -29,27 +31,31 @@ import {
 import { api, ApiError, clearToken, getToken, setToken } from "./api";
 import type {
   ApplicationStatus,
+  AuditLog,
   DocumentType,
   GrantApplication,
   Notification,
+  RequirementRegister,
   RoleName,
   User,
 } from "./types";
 import "./App.css";
 
-const documentTypes: DocumentType[] = [
-  "INVITATION",
-  "CONFERENCE_INFO",
-  "COST_ESTIMATE",
-  "TRAVEL_ORDER",
-  "RECEIPT",
-  "PROOF_OF_ATTENDANCE",
-  "OTHER",
-];
-
 const requiredSubmissionDocuments: DocumentType[] = ["INVITATION", "CONFERENCE_INFO", "COST_ESTIMATE"];
 const requiredApprovalDocuments: DocumentType[] = ["TRAVEL_ORDER"];
-const requiredExpenseDocuments: DocumentType[] = ["PROOF_OF_ATTENDANCE"];
+const requiredExpenseDocuments: DocumentType[] = ["RECEIPT", "PROOF_OF_ATTENDANCE"];
+
+const documentLabels: Record<DocumentType, string> = {
+  TRAVEL_ORDER: "Travel Order",
+  INVITATION: "Invitation / acceptance",
+  CONFERENCE_INFO: "Conference information",
+  COST_ESTIMATE: "Cost estimate",
+  RECEIPT: "Receipt",
+  PROOF_OF_ATTENDANCE: "Proof of attendance",
+  OTHER: "Other document",
+};
+
+const expenseCategories = ["Conference fee", "Travel", "Accommodation", "Meals", "Visa", "Other"] as const;
 
 const statusLabels: Record<ApplicationStatus, string> = {
   DRAFT: "Draft",
@@ -85,15 +91,104 @@ function formatDate(value?: string | null) {
   return new Intl.DateTimeFormat(undefined, { dateStyle: "medium" }).format(new Date(value));
 }
 
+function addWorkingDays(value: string, days: number) {
+  const date = new Date(value);
+  let remaining = days;
+  while (remaining > 0) {
+    date.setDate(date.getDate() + 1);
+    const day = date.getDay();
+    if (day !== 0 && day !== 6) remaining -= 1;
+  }
+  return date.toISOString();
+}
+
+function expenseDeadline(application: GrantApplication) {
+  return addWorkingDays(application.travelEndDate, 2);
+}
+
 function todayInput() {
   return new Date().toISOString().slice(0, 10);
 }
 
+type ApplicationForm = {
+  conferenceTitle: string;
+  destinationCity: string;
+  destinationCountry: string;
+  travelStartDate: string;
+  travelEndDate: string;
+  purpose: string;
+  estimatedCost: number;
+  requestedAmount: number;
+};
+
+type ApplicationFormErrors = Partial<Record<keyof ApplicationForm, string>>;
+
+function validateApplicationForm(form: ApplicationForm): ApplicationFormErrors {
+  const errors: ApplicationFormErrors = {};
+
+  if (form.conferenceTitle.trim().length < 3) {
+    errors.conferenceTitle = "Conference title must be at least 3 characters.";
+  }
+  if (form.destinationCity.trim().length < 2) {
+    errors.destinationCity = "Destination city is required.";
+  }
+  if (form.destinationCountry.trim().length < 2) {
+    errors.destinationCountry = "Destination country is required.";
+  }
+  if (!form.travelStartDate) {
+    errors.travelStartDate = "Travel start date is required.";
+  }
+  if (!form.travelEndDate) {
+    errors.travelEndDate = "Travel end date is required.";
+  }
+  if (form.travelStartDate && form.travelEndDate && new Date(form.travelEndDate) < new Date(form.travelStartDate)) {
+    errors.travelEndDate = "Travel end date must be after start date.";
+  }
+  if (form.purpose.trim().length < 10) {
+    errors.purpose = "Purpose must be at least 10 characters.";
+  }
+  if (!Number.isInteger(form.estimatedCost) || form.estimatedCost <= 0) {
+    errors.estimatedCost = "Estimated cost must be greater than 0.";
+  }
+  if (!Number.isInteger(form.requestedAmount) || form.requestedAmount <= 0) {
+    errors.requestedAmount = "Requested amount must be greater than 0.";
+  }
+
+  return errors;
+}
+
+function mapFieldErrors(error: unknown): ApplicationFormErrors {
+  if (!(error instanceof ApiError)) {
+    return {};
+  }
+
+  const details = error.details as { issues?: Array<{ path?: Array<string | number>; message: string }> };
+  const fieldErrors: ApplicationFormErrors = {};
+  for (const issue of details?.issues ?? []) {
+    const field = issue.path?.[0];
+    if (typeof field === "string" && field in emptyApplicationForm) {
+      fieldErrors[field as keyof ApplicationForm] = issue.message;
+    }
+  }
+  return fieldErrors;
+}
+
+const emptyApplicationForm: ApplicationForm = {
+  conferenceTitle: "",
+  destinationCity: "",
+  destinationCountry: "",
+  travelStartDate: todayInput(),
+  travelEndDate: todayInput(),
+  purpose: "",
+  estimatedCost: 0,
+  requestedAmount: 0,
+};
+
 function readError(error: unknown) {
   if (error instanceof ApiError) {
-    const details = error.details as { missingDocuments?: string[]; issues?: Array<{ message: string }> };
+    const details = error.details as { missingDocuments?: DocumentType[]; issues?: Array<{ message: string }> };
     if (details?.missingDocuments?.length) {
-      return `${error.message} Missing: ${details.missingDocuments.join(", ")}`;
+      return `${error.message} Missing: ${details.missingDocuments.map((type) => documentLabels[type] ?? type).join(", ")}`;
     }
     if (details?.issues?.length) {
       return `${error.message} ${details.issues.map((issue) => issue.message).join(" ")}`;
@@ -164,7 +259,7 @@ function Shell({ user, onLogout }: { user: User | null; onLogout: () => void }) 
     { to: "/reviewer", label: "Review", icon: ClipboardCheck, show: hasRole(user, "REVIEWER", "ADMIN") },
     { to: "/finance", label: "Finance", icon: Wallet, show: hasRole(user, "FINANCE", "ADMIN") },
     { to: "/admin", label: "Admin", icon: Users, show: hasRole(user, "ADMIN") },
-    { to: "/audit", label: "Audit", icon: History, show: hasRole(user, "ADMIN") },
+    { to: "/audit", label: "Audit", icon: History, show: hasRole(user, "ADMIN", "REVIEWER") },
   ];
 
   return (
@@ -400,26 +495,31 @@ function StatusBadge({ status }: { status: ApplicationStatus }) {
 function NewApplicationPage() {
   const navigate = useNavigate();
   const [error, setError] = useState("");
+  const [fieldErrors, setFieldErrors] = useState<ApplicationFormErrors>({});
   const [loading, setLoading] = useState(false);
-  const [form, setForm] = useState({
-    conferenceTitle: "",
-    destinationCity: "",
-    destinationCountry: "",
-    travelStartDate: todayInput(),
-    travelEndDate: todayInput(),
-    purpose: "",
-    estimatedCost: 0,
-    requestedAmount: 0,
-  });
+  const [form, setForm] = useState<ApplicationForm>(emptyApplicationForm);
+
+  function updateField<K extends keyof ApplicationForm>(field: K, value: ApplicationForm[K]) {
+    setForm((current) => ({ ...current, [field]: value }));
+    setFieldErrors((current) => ({ ...current, [field]: undefined }));
+  }
 
   async function submit(event: FormEvent) {
     event.preventDefault();
+    const validationErrors = validateApplicationForm(form);
+    setFieldErrors(validationErrors);
+    if (Object.keys(validationErrors).length > 0) {
+      setError("Please fix the highlighted fields before saving.");
+      return;
+    }
+
     setLoading(true);
     setError("");
     try {
       const result = await api.createApplication(form);
       navigate(`/applications/${result.application.id}`);
     } catch (error) {
+      setFieldErrors(mapFieldErrors(error));
       setError(readError(error));
     } finally {
       setLoading(false);
@@ -435,35 +535,43 @@ function NewApplicationPage() {
       <form onSubmit={submit} className="form-grid two-cols">
         <label>
           Conference title
-          <input value={form.conferenceTitle} onChange={(event) => setForm({ ...form, conferenceTitle: event.target.value })} />
+          <input value={form.conferenceTitle} onChange={(event) => updateField("conferenceTitle", event.target.value)} />
+          {fieldErrors.conferenceTitle && <span className="field-error">{fieldErrors.conferenceTitle}</span>}
         </label>
         <label>
           Destination city
-          <input value={form.destinationCity} onChange={(event) => setForm({ ...form, destinationCity: event.target.value })} />
+          <input value={form.destinationCity} onChange={(event) => updateField("destinationCity", event.target.value)} />
+          {fieldErrors.destinationCity && <span className="field-error">{fieldErrors.destinationCity}</span>}
         </label>
         <label>
           Destination country
-          <input value={form.destinationCountry} onChange={(event) => setForm({ ...form, destinationCountry: event.target.value })} />
+          <input value={form.destinationCountry} onChange={(event) => updateField("destinationCountry", event.target.value)} />
+          {fieldErrors.destinationCountry && <span className="field-error">{fieldErrors.destinationCountry}</span>}
         </label>
         <label>
           Travel start
-          <input type="date" value={form.travelStartDate} onChange={(event) => setForm({ ...form, travelStartDate: event.target.value })} />
+          <input type="date" value={form.travelStartDate} onChange={(event) => updateField("travelStartDate", event.target.value)} />
+          {fieldErrors.travelStartDate && <span className="field-error">{fieldErrors.travelStartDate}</span>}
         </label>
         <label>
           Travel end
-          <input type="date" value={form.travelEndDate} onChange={(event) => setForm({ ...form, travelEndDate: event.target.value })} />
+          <input type="date" value={form.travelEndDate} onChange={(event) => updateField("travelEndDate", event.target.value)} />
+          {fieldErrors.travelEndDate && <span className="field-error">{fieldErrors.travelEndDate}</span>}
         </label>
         <label>
           Estimated cost
-          <input type="number" value={form.estimatedCost} onChange={(event) => setForm({ ...form, estimatedCost: Number(event.target.value) })} />
+          <input type="number" value={form.estimatedCost} onChange={(event) => updateField("estimatedCost", Number(event.target.value))} />
+          {fieldErrors.estimatedCost && <span className="field-error">{fieldErrors.estimatedCost}</span>}
         </label>
         <label>
           Requested amount
-          <input type="number" value={form.requestedAmount} onChange={(event) => setForm({ ...form, requestedAmount: Number(event.target.value) })} />
+          <input type="number" value={form.requestedAmount} onChange={(event) => updateField("requestedAmount", Number(event.target.value))} />
+          {fieldErrors.requestedAmount && <span className="field-error">{fieldErrors.requestedAmount}</span>}
         </label>
         <label className="full-span">
           Purpose
-          <textarea value={form.purpose} onChange={(event) => setForm({ ...form, purpose: event.target.value })} rows={4} />
+          <textarea value={form.purpose} onChange={(event) => updateField("purpose", event.target.value)} rows={4} />
+          {fieldErrors.purpose && <span className="field-error">{fieldErrors.purpose}</span>}
         </label>
         {error && <p className="error full-span">{error}</p>}
         <button className="primary-button full-span" disabled={loading} type="submit">
@@ -529,26 +637,19 @@ function ApplicationDetailPage({ user }: { user: User | null }) {
           <Detail label="Travel period" value={`${formatDate(application.travelStartDate)} - ${formatDate(application.travelEndDate)}`} />
           <Detail label="Estimated cost" value={formatMoney(application.estimatedCost)} />
           <Detail label="Requested amount" value={formatMoney(application.requestedAmount)} />
+          <Detail label="Expense deadline" value={formatDate(expenseDeadline(application))} />
+          <Detail label="Deadline exception" value={application.deadlineExceptions?.length ? "Granted" : "Not granted"} />
         </div>
         <p className="purpose">{application.purpose}</p>
         {message && <p className="success">{message}</p>}
         {error && <p className="error">{error}</p>}
       </section>
 
-      <Checklist application={application} />
-      <DocumentUpload applicationId={application.id} onDone={() => runAction(load, "Document uploaded.")} />
+      <DocumentCenter application={application} user={user} onDone={() => runAction(load, "Document uploaded.")} />
       <Timeline application={application} />
 
       {isOwner && ["DRAFT", "REFUSED"].includes(application.status) && (
-        <section className="panel">
-          <div className="panel-title">
-            <CheckCircle size={18} />
-            <h2>Submit Application</h2>
-          </div>
-          <button className="primary-button" type="button" onClick={() => runAction(() => api.submitApplication(application.id), "Application submitted.")}>
-            Submit for review
-          </button>
-        </section>
+        <SubmitApplicationPanel application={application} onSubmitted={load} />
       )}
 
       {hasRole(user, "REVIEWER", "ADMIN") && ["SUBMITTED", "UNDER_REVIEW"].includes(application.status) && (
@@ -557,6 +658,10 @@ function ApplicationDetailPage({ user }: { user: User | null }) {
 
       {hasRole(user, "FINANCE", "ADMIN") && ["APPROVED", "ADVANCE_RECORDED"].includes(application.status) && (
         <AdvancePanel application={application} onAction={runAction} />
+      )}
+
+      {hasRole(user, "REVIEWER", "ADMIN") && ["APPROVED", "ADVANCE_RECORDED", "EXPENSE_REPORT_SUBMITTED", "EXPENSE_VERIFIED"].includes(application.status) && (
+        <DeadlineExceptionPanel application={application} onAction={runAction} />
       )}
 
       {isOwner && ["APPROVED", "ADVANCE_RECORDED"].includes(application.status) && (
@@ -579,84 +684,192 @@ function Detail({ label, value }: { label: string; value: string }) {
   );
 }
 
-function Checklist({ application }: { application: GrantApplication }) {
-  const uploaded = new Set(application.documents.map((document) => document.type));
+function DocumentCenter({ application, user, onDone }: { application: GrantApplication; user: User | null; onDone: () => void }) {
+  const [files, setFiles] = useState<Partial<Record<DocumentType, File>>>({});
+  const [busyType, setBusyType] = useState<DocumentType | null>(null);
+  const [errorByType, setErrorByType] = useState<Partial<Record<DocumentType, string>>>({});
+  const [bulkError, setBulkError] = useState("");
+  const isOwner = application.applicantId === user?.employeeId;
+  const canUpload = isOwner && hasRole(user, "APPLICANT");
+  const canBulkDownload = hasRole(user, "REVIEWER", "ADMIN") && [
+    "APPROVED",
+    "ADVANCE_RECORDED",
+    "EXPENSE_REPORT_SUBMITTED",
+    "EXPENSE_VERIFIED",
+    "SETTLEMENT_CALCULATED",
+    "PAYMENT_CONFIRMED",
+    "CLOSED",
+  ].includes(application.status);
+
   const rows = [
-    ...requiredSubmissionDocuments.map((type) => ({ type, phase: "Submission" })),
-    ...requiredApprovalDocuments.map((type) => ({ type, phase: "Approval" })),
-    ...requiredExpenseDocuments.map((type) => ({ type, phase: "Expense report" })),
-  ];
+    ...requiredSubmissionDocuments.map((type) => ({ type, phase: "Submission", uploadableStatuses: ["DRAFT", "REFUSED"] })),
+    ...requiredApprovalDocuments.map((type) => ({ type, phase: "Approval", uploadableStatuses: ["DRAFT", "REFUSED", "SUBMITTED", "UNDER_REVIEW"] })),
+    ...requiredExpenseDocuments.map((type) => ({ type, phase: "Expense report", uploadableStatuses: ["APPROVED", "ADVANCE_RECORDED"] })),
+  ] as Array<{ type: DocumentType; phase: string; uploadableStatuses: ApplicationStatus[] }>;
+
+  function latestDocument(type: DocumentType) {
+    return application.documents
+      .filter((document) => document.type === type)
+      .sort((left, right) => new Date(right.uploadedAt).getTime() - new Date(left.uploadedAt).getTime())[0];
+  }
+
+  async function upload(type: DocumentType) {
+    const file = files[type];
+    if (!file) {
+      setErrorByType((current) => ({ ...current, [type]: "Choose a PDF or image file first." }));
+      return;
+    }
+
+    const formData = new FormData();
+    formData.append("type", type);
+    formData.append("file", file);
+
+    setBusyType(type);
+    setErrorByType((current) => ({ ...current, [type]: "" }));
+    try {
+      await api.uploadDocument(application.id, formData);
+      setFiles((current) => ({ ...current, [type]: undefined }));
+      onDone();
+    } catch (error) {
+      setErrorByType((current) => ({ ...current, [type]: readError(error) }));
+    } finally {
+      setBusyType(null);
+    }
+  }
+
+  async function download(documentId: string, filename: string) {
+    setBulkError("");
+    try {
+      await api.downloadDocument(documentId, filename);
+    } catch (error) {
+      setBulkError(readError(error));
+    }
+  }
+
+  async function bulkDownload() {
+    setBulkError("");
+    try {
+      await api.bulkDownloadDocuments(application.id, `${application.conferenceTitle}-documents.tar`);
+    } catch (error) {
+      setBulkError(readError(error));
+    }
+  }
 
   return (
     <section className="panel">
-      <div className="panel-title">
-        <ClipboardCheck size={18} />
-        <h2>Document Checklist</h2>
+      <div className="panel-title split-title">
+        <div>
+          <ClipboardCheck size={18} />
+          <h2>Document Checklist</h2>
+        </div>
+        {canBulkDownload && (
+          <button className="secondary-button" type="button" onClick={bulkDownload}>
+            <Archive size={18} />
+            Bulk download
+          </button>
+        )}
       </div>
-      <div className="checklist">
-        {rows.map((row) => (
-          <div key={`${row.phase}-${row.type}`} className="check-row">
-            {uploaded.has(row.type) ? <CheckCircle size={18} /> : <XCircle size={18} />}
-            <div>
-              <strong>{row.type.replaceAll("_", " ")}</strong>
-              <span>{row.phase}</span>
+      <div className="document-grid">
+        {rows.map((row) => {
+          const document = latestDocument(row.type);
+          const uploaded = Boolean(document);
+          const mayUploadThisDocument = canUpload && row.uploadableStatuses.includes(application.status);
+
+          return (
+            <div key={`${row.phase}-${row.type}`} className={`document-card ${uploaded ? "is-uploaded" : "is-missing"}`}>
+              <div className="document-status">
+                {uploaded ? <CheckCircle size={20} /> : <XCircle size={20} />}
+                <div>
+                  <strong>{documentLabels[row.type]}</strong>
+                  <span>{row.phase} - {uploaded ? "Uploaded" : "Missing"}</span>
+                </div>
+              </div>
+
+              {document && (
+                <div className="document-meta">
+                  <span>{document.originalName}</span>
+                  <button className="secondary-button" type="button" onClick={() => download(document.id, document.originalName)}>
+                    <Download size={16} />
+                    Download
+                  </button>
+                </div>
+              )}
+
+              {mayUploadThisDocument ? (
+                <div className="document-upload">
+                  <input
+                    type="file"
+                    accept="application/pdf,image/*"
+                    onChange={(event) => setFiles((current) => ({ ...current, [row.type]: event.target.files?.[0] ?? undefined }))}
+                  />
+                  <button className="secondary-button" disabled={!files[row.type] || busyType === row.type} type="button" onClick={() => upload(row.type)}>
+                    <Upload size={16} />
+                    {busyType === row.type ? "Uploading..." : uploaded ? "Replace" : "Upload"}
+                  </button>
+                </div>
+              ) : (
+                <p className="muted small-note">
+                  {canUpload ? "Upload is not available at this application stage." : "Available for review only."}
+                </p>
+              )}
+
+              {errorByType[row.type] && <p className="error">{errorByType[row.type]}</p>}
             </div>
-          </div>
-        ))}
+          );
+        })}
       </div>
+      {bulkError && <p className="error">{bulkError}</p>}
     </section>
   );
 }
 
-function DocumentUpload({ applicationId, onDone }: { applicationId: string; onDone: () => void }) {
-  const [type, setType] = useState<DocumentType>("INVITATION");
-  const [file, setFile] = useState<File | null>(null);
+function SubmitApplicationPanel({ application, onSubmitted }: { application: GrantApplication; onSubmitted: () => Promise<void> }) {
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
+  const [errorLog, setErrorLog] = useState<string[]>([]);
+  const [message, setMessage] = useState("");
 
-  async function submit(event: FormEvent) {
-    event.preventDefault();
-    if (!file) return;
+  async function submit() {
     setBusy(true);
-    const formData = new FormData();
-    formData.append("type", type);
-    formData.append("file", file);
+    setMessage("");
+
+    const uploaded = new Set(application.documents.map((document) => document.type));
+    const missing = requiredSubmissionDocuments.filter((type) => !uploaded.has(type));
+    if (missing.length > 0) {
+      setErrorLog(missing.map((type) => `${documentLabels[type]} is missing.`));
+      setBusy(false);
+      return;
+    }
+
+    setErrorLog([]);
     try {
-      setError("");
-      await api.uploadDocument(applicationId, formData);
-      setFile(null);
-      onDone();
+      await api.submitApplication(application.id);
+      setMessage("Application submitted.");
+      await onSubmitted();
     } catch (error) {
-      setError(readError(error));
+      setErrorLog([readError(error)]);
     } finally {
       setBusy(false);
     }
   }
 
   return (
-    <section className="panel">
+    <section className="panel submit-panel">
       <div className="panel-title">
-        <Upload size={18} />
-        <h2>Upload Document</h2>
+        <CheckCircle size={18} />
+        <h2>Submit Application</h2>
       </div>
-      <form className="form-grid" onSubmit={submit}>
-        <label>
-          Type
-          <select value={type} onChange={(event) => setType(event.target.value as DocumentType)}>
-            {documentTypes.map((item) => (
-              <option key={item} value={item}>{item.replaceAll("_", " ")}</option>
-            ))}
-          </select>
-        </label>
-        <label>
-          File
-          <input type="file" accept="application/pdf,image/*" onChange={(event) => setFile(event.target.files?.[0] ?? null)} />
-        </label>
-        <button className="secondary-button" disabled={!file || busy} type="submit">
-          Upload
-        </button>
-        {error && <p className="error">{error}</p>}
-      </form>
+      <button className="primary-button" type="button" disabled={busy} onClick={submit}>
+        {busy ? "Submitting..." : "Submit for review"}
+      </button>
+      {message && <p className="success">{message}</p>}
+      {errorLog.length > 0 && (
+        <div className="error-log">
+          <strong>Submission error log</strong>
+          <ul>
+            {errorLog.map((item) => <li key={item}>{item}</li>)}
+          </ul>
+        </div>
+      )}
     </section>
   );
 }
@@ -752,6 +965,38 @@ function AdvancePanel({ application, onAction }: {
   );
 }
 
+function DeadlineExceptionPanel({ application, onAction }: {
+  application: GrantApplication;
+  onAction: (action: () => Promise<unknown>, success: string) => Promise<void>;
+}) {
+  const [justification, setJustification] = useState("Authorized exception for late post-travel expense reporting.");
+  const granted = application.deadlineExceptions?.[0];
+
+  return (
+    <section className="panel">
+      <div className="panel-title">
+        <History size={18} />
+        <h2>Deadline Exception</h2>
+      </div>
+      <div className="detail-grid">
+        <Detail label="Report deadline" value={formatDate(expenseDeadline(application))} />
+        <Detail label="Current exception" value={granted ? `Granted ${formatDate(granted.createdAt)}` : "None"} />
+      </div>
+      <label>
+        Justification
+        <textarea value={justification} onChange={(event) => setJustification(event.target.value)} rows={3} />
+      </label>
+      <button
+        className="primary-button"
+        type="button"
+        onClick={() => onAction(() => api.grantDeadlineException(application.id, justification), "Deadline exception granted.")}
+      >
+        Approve exception
+      </button>
+    </section>
+  );
+}
+
 function ExpenseReportPanel({ application, onAction }: {
   application: GrantApplication;
   onAction: (action: () => Promise<unknown>, success: string) => Promise<void>;
@@ -766,11 +1011,18 @@ function ExpenseReportPanel({ application, onAction }: {
     setItems((current) => current.map((item, itemIndex) => itemIndex === index ? { ...item, [key]: value } : item));
   };
 
+  const uploaded = new Set(application.documents.map((document) => document.type));
+  const missingExpenseDocs = requiredExpenseDocuments.filter((type) => !uploaded.has(type));
+
   return (
     <section className="panel">
       <div className="panel-title">
         <FileText size={18} />
         <h2>Expense Report</h2>
+      </div>
+      <div className="detail-grid">
+        <Detail label="Submission deadline" value={formatDate(expenseDeadline(application))} />
+        <Detail label="Required evidence" value={missingExpenseDocs.length ? missingExpenseDocs.map((type) => documentLabels[type]).join(", ") : "Complete"} />
       </div>
       <label>
         Summary
@@ -779,7 +1031,9 @@ function ExpenseReportPanel({ application, onAction }: {
       <div className="expense-items">
         {items.map((item, index) => (
           <div key={index} className="expense-row">
-            <input value={item.category} onChange={(event) => updateItem(index, "category", event.target.value)} />
+            <select value={item.category} onChange={(event) => updateItem(index, "category", event.target.value)}>
+              {expenseCategories.map((category) => <option key={category} value={category}>{category}</option>)}
+            </select>
             <input value={item.description} onChange={(event) => updateItem(index, "description", event.target.value)} />
             <input type="number" value={item.amount} onChange={(event) => updateItem(index, "amount", Number(event.target.value))} />
           </div>
@@ -840,6 +1094,10 @@ function SettlementPanel({ application, onAction }: {
         <button className="primary-button" type="button" onClick={() => onAction(() => api.calculateSettlement(report.id), "Settlement calculated.")}>
           Calculate settlement
         </button>
+        <button className="secondary-button" type="button" onClick={() => onAction(() => api.exportSettlementsCsv(), "Settlement export downloaded.")}>
+          <Download size={16} />
+          Export CSV
+        </button>
       </div>
       {settlement && (
         <div className="settlement-result">
@@ -870,6 +1128,8 @@ function SettlementPanel({ application, onAction }: {
 
 function QueuePage({ user, mode }: { user: User | null; mode: "reviewer" | "finance" }) {
   const { applications, loading, error } = useApplications();
+  const [exportMessage, setExportMessage] = useState("");
+  const [exportError, setExportError] = useState("");
 
   if (mode === "reviewer" && !hasRole(user, "REVIEWER", "ADMIN")) return <Navigate to="/dashboard" replace />;
   if (mode === "finance" && !hasRole(user, "FINANCE", "ADMIN")) return <Navigate to="/dashboard" replace />;
@@ -880,13 +1140,34 @@ function QueuePage({ user, mode }: { user: User | null; mode: "reviewer" | "fina
       ["APPROVED", "ADVANCE_RECORDED", "EXPENSE_REPORT_SUBMITTED", "EXPENSE_VERIFIED", "SETTLEMENT_CALCULATED"].includes(application.status),
     );
 
+  async function exportSettlements() {
+    setExportError("");
+    setExportMessage("");
+    try {
+      await api.exportSettlementsCsv();
+      setExportMessage("Settlement CSV export downloaded.");
+    } catch (error) {
+      setExportError(readError(error));
+    }
+  }
+
   return (
     <section className="page-grid">
       <div className="page-heading">
-        <h2>{mode === "reviewer" ? "Review Queue" : "Finance Queue"}</h2>
-        <span>{filtered.length} active items</span>
+        <div>
+          <h2>{mode === "reviewer" ? "Review Queue" : "Finance Queue"}</h2>
+          <span>{filtered.length} active items</span>
+        </div>
+        {mode === "finance" && (
+          <button className="secondary-button" type="button" onClick={exportSettlements}>
+            <Download size={18} />
+            Export settlements
+          </button>
+        )}
       </div>
       {error && <p className="error">{error}</p>}
+      {exportError && <p className="error">{exportError}</p>}
+      {exportMessage && <p className="success">{exportMessage}</p>}
       {loading ? <p>Loading queue...</p> : <ApplicationTable applications={filtered} />}
     </section>
   );
@@ -903,6 +1184,16 @@ function AdminPage({ user }: { user: User | null }) {
 
   if (!hasRole(user, "ADMIN")) return <Navigate to="/dashboard" replace />;
 
+  async function updateEligibility(targetUser: User) {
+    setError("");
+    try {
+      const result = await api.updateEligibility(targetUser.id, !targetUser.eligibleEmployee);
+      setUsers((current) => current.map((item) => item.id === targetUser.id ? result.user : item));
+    } catch (error) {
+      setError(readError(error));
+    }
+  }
+
   return (
     <section className="panel table-panel">
       <div className="panel-title">
@@ -917,6 +1208,7 @@ function AdminPage({ user }: { user: User | null }) {
             <th>Email</th>
             <th>Roles</th>
             <th>Eligible</th>
+            <th></th>
           </tr>
         </thead>
         <tbody>
@@ -926,6 +1218,13 @@ function AdminPage({ user }: { user: User | null }) {
               <td>{user.email}</td>
               <td>{user.roles.join(", ")}</td>
               <td>{user.eligibleEmployee ? "Yes" : "No"}</td>
+              <td>
+                {user.employeeId && (
+                  <button className="secondary-button" type="button" onClick={() => updateEligibility(user)}>
+                    {user.eligibleEmployee ? "Mark ineligible" : "Mark eligible"}
+                  </button>
+                )}
+              </td>
             </tr>
           ))}
         </tbody>
@@ -935,47 +1234,118 @@ function AdminPage({ user }: { user: User | null }) {
 }
 
 function AuditPage({ user }: { user: User | null }) {
-  const [logs, setLogs] = useState<Array<{ id: string; action: string; objectType: string; result: string; userRole: string; createdAt: string; user?: { name: string } | null }>>([]);
+  const [logs, setLogs] = useState<AuditLog[]>([]);
+  const [requirements, setRequirements] = useState<RequirementRegister[]>([]);
+  const [notifications, setNotifications] = useState<Notification[]>([]);
   const [error, setError] = useState("");
 
   useEffect(() => {
-    if (!hasRole(user, "ADMIN")) return;
+    if (!hasRole(user, "ADMIN", "REVIEWER")) return;
     api.auditLogs().then(({ logs }) => setLogs(logs)).catch((error) => setError(readError(error)));
+    api.requirementsRegister().then(({ requirements }) => setRequirements(requirements)).catch((error) => setError(readError(error)));
+    api.notifications().then(({ notifications }) => setNotifications(notifications)).catch((error) => setError(readError(error)));
   }, [user]);
 
-  if (!hasRole(user, "ADMIN")) return <Navigate to="/dashboard" replace />;
+  if (!hasRole(user, "ADMIN", "REVIEWER")) return <Navigate to="/dashboard" replace />;
 
   return (
-    <section className="panel table-panel">
-      <div className="panel-title">
-        <History size={18} />
-        <h2>Audit Log</h2>
-      </div>
-      {error && <p className="error">{error}</p>}
-      <table>
-        <thead>
-          <tr>
-            <th>Action</th>
-            <th>Object</th>
-            <th>User</th>
-            <th>Role</th>
-            <th>Result</th>
-            <th>Date</th>
-          </tr>
-        </thead>
-        <tbody>
-          {logs.map((log) => (
-            <tr key={log.id}>
-              <td>{log.action}</td>
-              <td>{log.objectType}</td>
-              <td>{log.user?.name ?? "System"}</td>
-              <td>{log.userRole}</td>
-              <td>{log.result}</td>
-              <td>{formatDate(log.createdAt)}</td>
+    <section className="page-grid">
+      <section className="panel table-panel">
+        <div className="panel-title">
+          <History size={18} />
+          <h2>Audit Log</h2>
+        </div>
+        {error && <p className="error">{error}</p>}
+        <table>
+          <thead>
+            <tr>
+              <th>Action</th>
+              <th>Object</th>
+              <th>User</th>
+              <th>Role</th>
+              <th>Result</th>
+              <th>Traceability</th>
+              <th>Date</th>
             </tr>
-          ))}
-        </tbody>
-      </table>
+          </thead>
+          <tbody>
+            {logs.map((log) => (
+              <tr key={log.id}>
+                <td>{log.action}</td>
+                <td>{log.objectType}</td>
+                <td>{log.user?.name ?? "System"}</td>
+                <td>{log.userRole}</td>
+                <td>{log.result}</td>
+                <td>{log.metadata?.traceability?.requirements?.join(", ") ?? "-"}</td>
+                <td>{formatDate(log.createdAt)}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </section>
+
+      <section className="panel table-panel">
+        <div className="panel-title">
+          <Bell size={18} />
+          <h2>Notification Log</h2>
+        </div>
+        <table>
+          <thead>
+            <tr>
+              <th>Type</th>
+              <th>Recipient</th>
+              <th>Subject</th>
+              <th>Status</th>
+              <th>Date</th>
+            </tr>
+          </thead>
+          <tbody>
+            {notifications.map((notification) => (
+              <tr key={notification.id}>
+                <td>{notification.type}</td>
+                <td>{notification.recipientEmail ?? "-"}</td>
+                <td>{notification.subject}</td>
+                <td>{notification.deliveryStatus ?? "LOGGED"}</td>
+                <td>{formatDate(notification.createdAt)}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </section>
+
+      <section className="panel table-panel">
+        <div className="panel-title">
+          <ClipboardCheck size={18} />
+          <h2>Requirements Register</h2>
+        </div>
+        <table>
+          <thead>
+            <tr>
+              <th>ID</th>
+              <th>Requirement</th>
+              <th>Priority</th>
+              <th>Goal</th>
+              <th>Use case</th>
+              <th>Status</th>
+            </tr>
+          </thead>
+          <tbody>
+            {requirements.map((requirement) => (
+              <tr key={requirement.id}>
+                <td>{requirement.id}</td>
+                <td>
+                  <strong>{requirement.name}</strong>
+                  <span className="table-note">{requirement.description}</span>
+                </td>
+                <td>{requirement.priority}</td>
+                <td>{requirement.relatedGoal ?? "-"}</td>
+                <td>{requirement.relatedUseCase ?? "-"}</td>
+                <td>{requirement.status}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </section>
     </section>
   );
 }
